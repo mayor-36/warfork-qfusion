@@ -30,6 +30,7 @@ struct mempool_s *soundpool;
 cvar_t *s_volume;
 cvar_t *s_musicvolume;
 cvar_t *s_openAL_device;
+cvar_t *s_openAL_loopback;
 
 cvar_t *s_doppler;
 cvar_t *s_sound_velocity;
@@ -41,6 +42,11 @@ cvar_t *s_flip;
 static int s_registration_sequence = 1;
 static bool s_registering;
 static bool s_cmds_registered;
+
+// demoavi audio capture state (main thread only)
+static bool s_avi_video;
+static unsigned s_avi_frame_msec;
+static unsigned s_avi_last_update_time;
 
 // batch entity spatializations
 static unsigned s_num_ent_spats;
@@ -117,6 +123,9 @@ bool SF_Init( void *hwnd, int maxEntities, bool verbose )
 	s_num_ent_spats = 0;
 	s_registering = false;
 	s_cmds_registered = false;
+	s_avi_video = false;
+	s_avi_frame_msec = 0;
+	s_avi_last_update_time = 0;
 
 #ifdef OPENAL_RUNTIME
 	if( !QAL_Init( ALDRIVER, verbose ) )
@@ -141,6 +150,8 @@ bool SF_Init( void *hwnd, int maxEntities, bool verbose )
 	s_sound_velocity = trap_Cvar_Get( "s_sound_velocity", "10976", CVAR_DEVELOPER );
 	s_stereo2mono = trap_Cvar_Get ( "s_stereo2mono", "0", CVAR_ARCHIVE );
 	s_globalfocus = trap_Cvar_Get( "s_globalfocus", "0", CVAR_ARCHIVE );
+	// intentionally not archived: loopback mode has no audible output
+	s_openAL_loopback = trap_Cvar_Get( "s_openAL_loopback", "0", CVAR_LATCH_SOUND );
 	s_flip = trap_Cvar_Get( "cl_flip", "0", CVAR_ARCHIVE );
 
 #ifdef ENABLE_PLAY
@@ -315,7 +326,9 @@ static void SF_FreeSound( sfx_t *sfx )
 */
 void SF_Activate( bool active )
 {
-	if( !active && s_globalfocus->integer ) {
+	// loopback output is never audible, so muting it on focus loss would only
+	// punch silent holes into an offline demoavi capture
+	if( !active && ( s_globalfocus->integer || S_LoopbackActive() ) ) {
 		return;
 	}
 
@@ -381,11 +394,34 @@ void SF_PauseBackgroundTrack( void )
 }
 
 /*
+* SF_GetAviAudioFormat
+*/
+bool SF_GetAviAudioFormat( int *sampleRate, int *channels, int *bitsPerSample )
+{
+	if( !S_LoopbackActive() )
+		return false;
+
+	if( sampleRate )
+		*sampleRate = S_LoopbackRate();
+	if( channels )
+		*channels = 2;
+	if( bitsPerSample )
+		*bitsPerSample = 16;
+
+	return true;
+}
+
+/*
 * SF_BeginAviDemo
 */
-void SF_BeginAviDemo( void )
+void SF_BeginAviDemo( bool containerMode, unsigned frameMsec )
 {
-	S_IssueAviDemoCmd( s_cmdPipe, true );
+	// latched together with cls.demo.avi_video in CL_BeginDemoAviDump
+	s_avi_video = trap_Cvar_Value( "cl_demoavi_video" ) != 0.0f;
+	s_avi_frame_msec = frameMsec > 0 ? frameMsec : 1u;
+	s_avi_last_update_time = trap_Milliseconds();
+
+	S_IssueAviDemoCmd( s_cmdPipe, true, containerMode );
 }
 
 /*
@@ -393,7 +429,9 @@ void SF_BeginAviDemo( void )
 */
 void SF_StopAviDemo( void )
 {
-	S_IssueAviDemoCmd( s_cmdPipe, false );
+	S_IssueAviDemoCmd( s_cmdPipe, false, false );
+	S_FinishSoundCmdPipe( s_cmdPipe );
+	s_avi_frame_msec = 0;
 }
 
 /*
@@ -485,6 +523,29 @@ void SF_AddLoopSound( sfx_t *sfx, int entnum, float fvol, float attenuation )
 }
 
 /*
+* SF_AviFrameMsec
+*
+* Output duration of the demoavi frame being written, in milliseconds.
+*/
+static unsigned SF_AviFrameMsec( void )
+{
+	unsigned now = trap_Milliseconds();
+	unsigned msec;
+
+	if( s_avi_video ) {
+		// same fixed step as CL_Frame, latched at capture start so mid-capture
+		// cl_demoavi_fps edits cannot desync audio and video
+		msec = s_avi_frame_msec > 0 ? s_avi_frame_msec : 1u;
+	} else {
+		// audio-only capture: CL_Frame runs on wall-clock time
+		msec = now - s_avi_last_update_time;
+	}
+
+	s_avi_last_update_time = now;
+	return msec;
+}
+
+/*
 * SF_Update
 */
 void SF_Update( const vec3_t origin, const vec3_t velocity, const mat3_t axis, bool avidump )
@@ -494,7 +555,7 @@ void SF_Update( const vec3_t origin, const vec3_t velocity, const mat3_t axis, b
 		s_num_ent_spats = 0;
 	}
 
-	S_IssueSetListenerCmd( s_cmdPipe, origin, velocity, axis, avidump );
+	S_IssueSetListenerCmd( s_cmdPipe, origin, velocity, axis, avidump, avidump ? SF_AviFrameMsec() : 0 );
 }
 
 /*
