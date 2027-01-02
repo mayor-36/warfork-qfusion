@@ -34,6 +34,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "ri_renderer.h"
 #include "ri_types.h"
 #include "ri_vk.h"
+#include "ri_d3d12.h"
 #include "ri_mtl.h"
 
 #include "../qalgo/hash.h"
@@ -52,6 +53,8 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define IMAGE_SAMPLER_CACHE_SIZE 16
 
 static struct RISampler_s samplerCache[IMAGE_SAMPLER_CACHE_SIZE] = { 0 };
+static hash_t samplerConfigHash[IMAGE_SAMPLER_CACHE_SIZE] = { 0 };
+static uint64_t samplerCookieGen = 0;
 
 typedef struct {
 	int ctx;
@@ -68,58 +71,28 @@ enum ImageFilter {
 	IMAGE_FILTER_LINEAR,
 };
 
-static int defaultFilterMin = IMAGE_FILTER_NEAREST;
-static int defaultFilterMag = IMAGE_FILTER_NEAREST;
+static int defaultFilterMin = IMAGE_FILTER_LINEAR;
+static int defaultFilterMag = IMAGE_FILTER_LINEAR;
 static int defaultFilterMipMap = IMAGE_FILTER_LINEAR;
-static int defaultAnisotropicFilter = 0;
+static bool defaultMipMapped = true;
+static int defaultAnisotropicFilter = 1;
 
 #define MAX_MIP_SAMPLES 16
 
 static void __FreeImage( struct image_s *image );
-static void __R_CopyTextureDataTexture( struct image_s *image, int layer, int mipOffset, int x, int y, int w, int h, enum RI_Format_e srcFormat, uint8_t *data );
+static void __R_CopyTextureDataTexture( struct image_s *image, int layer, int mipOffset, int x, int y, int w, int h, enum RI_Format_e srcFormat, uint8_t *data, size_t srcRowPitch, uint32_t postState );
 static enum RI_Format_e __R_GetImageFormat( struct image_s *image );
 static uint16_t __R_calculateMipMapLevel( int flags, int width, int height, uint32_t minMipSize );
-#if ( DEVICE_IMPL_MTL )
-static void __R_CreateMTLTexture( struct image_s *image, enum RI_Format_e destFormat, uint32_t mipLevels, int width, int height );
+#if ( DEVICE_IMPL_MTL || DEVICE_IMPL_D3D12 )
+static void __R_CreateNativeTexture( struct image_s *image, enum RI_Format_e destFormat, uint32_t mipLevels, int width, int height );
 #endif
 
 // image data is attached to the buffer
 static void __FreeGPUImageData( struct image_s *image )
 {
-#if ( DEVICE_IMPL_VULKAN )
-	if( RIIsTargetSelected( RI_DEVICE_API_VK ) ) {
-		{
-			assert( RI_VK_DESCRIPTOR_IS_IMAGE( image->binding ) );
-			struct RIFree_s freeSlot = { 0 };
-			struct r_frame_set_s *activeset = RI_ACTIVE_FRAMESET();
-			freeSlot.type = RI_FREE_VK_VMA_AllOC;
-			freeSlot.vmaAlloc = image->vk.vmaAlloc;
-			arrpush( activeset->freeList, freeSlot );
-
-			freeSlot.type = RI_FREE_VK_IMAGE;
-			freeSlot.vkImage = image->handle.vk.image;
-			arrpush( activeset->freeList, freeSlot );
-
-			freeSlot.type = RI_FREE_VK_IMAGEVIEW;
-			freeSlot.vkImageView = image->view.vk.image;
-			arrpush( activeset->freeList, freeSlot );
-			memset( &image->view, 0, sizeof( struct RITextureView_s ) );
-			memset( &image->binding, 0, sizeof( struct RIDescriptor_s ) );
-			image->vk.vmaAlloc = VK_NULL_HANDLE;
-		}
-	}
-#endif
-#if ( DEVICE_IMPL_MTL )
-	if( RIIsTargetSelected( RI_DEVICE_API_MTL ) ) {
-		{
-			// Defer the release like the Vulkan arm: in-flight frames may still reference the texture.
-			// RIDeferFreeTexture drops the single texture/view reference and zeroes handle + view.
-			struct r_frame_set_s *activeset = RI_ACTIVE_FRAMESET();
-			RIDeferFreeTexture( &activeset->freeList, &image->handle, &image->view );
-			memset( &image->binding, 0, sizeof( struct RIDescriptor_s ) );
-		}
-	}
-#endif
+	// Deferred: in-flight frames may still reference the texture.
+	RIDeferFreeTexture( &RI_ACTIVE_FRAMESET()->freeList, &image->handle, &image->view );
+	memset( &image->binding, 0, sizeof( struct RIDescriptor_s ) );
 }
 
 // Collapse the sampler-affecting IT_ flags to a dense category in [0, IMAGE_SAMPLER_CACHE_SIZE).
@@ -143,148 +116,188 @@ static unsigned R_SamplerCategory( int flags )
 
 struct RISampler_s *R_ResolveSamplerDescriptor( int flags )
 {
+	const unsigned cat = R_SamplerCategory( flags );
+	struct RISampler_s *slot = &samplerCache[cat];
+
+	const unsigned filter = cat & 0x3u;
+	const bool clamp = ( cat >> 2 ) & 0x1u;
+	const bool compare = ( cat >> 3 ) & 0x1u;
+
+	// Hash an explicit, padding-free key (never raw backend create structs, whose padding bytes can
+	// contain stack garbage). Only fold global filter/anisotropy state into category 2 (mipmapped)
+	// so static categories stay immutable.
+	const struct {
+		uint32_t cat;
+		int32_t fmin;
+		int32_t fmag;
+		int32_t fmip;
+		int32_t mipMapped;
+		int32_t aniso;
+	} key = {
+		cat,
+		( filter == 2 ) ? defaultFilterMin : 0,
+		( filter == 2 ) ? defaultFilterMag : 0,
+		( filter == 2 ) ? defaultFilterMipMap : 0,
+		( filter == 2 ) ? ( defaultMipMapped ? 1 : 0 ) : 0,
+		( filter == 2 && defaultMipMapped ) ? max( 1, defaultAnisotropicFilter ) : 1,
+	};
+	hash_t configHash = hash_data( HASH_INITIAL_VALUE, &key, sizeof( key ) );
+	if( !configHash )
+		configHash = 1;
+
+	if( samplerConfigHash[cat] != configHash || !IsRISamplerValid( slot ) ) {
+		// Retire the previous handle through the frame free list so it is destroyed once the GPU is
+		// done with it (and at device shutdown) instead of leaking. Assign a monotonic instance cookie
+		// (distinct from configHash) so toggling a cvar back (e.g. 1 -> 8 -> 1) never cache-hits a
+		// descriptor cache entry referencing the retired/destroyed sampler.
+		RIDeferFreeSampler( &RI_ACTIVE_FRAMESET()->freeList, slot );
+
 #if ( DEVICE_IMPL_VULKAN )
-	if( RIIsTargetSelected( RI_DEVICE_API_VK ) ) {
-		const unsigned cat = R_SamplerCategory( flags );
-		struct RISampler_s *slot = &samplerCache[cat];
-
-		const unsigned filter = cat & 0x3u;
-		const bool clamp = ( cat >> 2 ) & 0x1u;
-		const bool compare = ( cat >> 3 ) & 0x1u;
-
-		VkSamplerCreateInfo info = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
-		switch( filter ) {
-			case 0: // IT_NOFILTERING
-				info.minFilter = VK_FILTER_LINEAR;
-				info.magFilter = VK_FILTER_LINEAR;
-				info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-				break;
-			case 1: // IT_DEPTH
-				info.minFilter = VK_FILTER_LINEAR;
-				info.magFilter = VK_FILTER_LINEAR;
-				info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-				info.maxAnisotropy = defaultAnisotropicFilter;
-				info.anisotropyEnable = defaultAnisotropicFilter > 1.0f;
-				break;
-			case 2: { // mipmapped, uses the default filter preset
-				const VkFilter filterMapping[] = { [IMAGE_FILTER_LINEAR] = VK_FILTER_LINEAR, [IMAGE_FILTER_NEAREST] = VK_FILTER_NEAREST };
-				const VkSamplerMipmapMode mapMapFilterMapping[] = { [IMAGE_FILTER_LINEAR] = VK_SAMPLER_MIPMAP_MODE_LINEAR, [IMAGE_FILTER_NEAREST] = VK_SAMPLER_MIPMAP_MODE_NEAREST };
-				info.minFilter = filterMapping[defaultFilterMin];
-				info.magFilter = filterMapping[defaultFilterMag];
-				info.mipmapMode = mapMapFilterMapping[defaultFilterMipMap];
-				info.maxLod = 16;
-				info.maxAnisotropy = defaultAnisotropicFilter;
-				info.anisotropyEnable = defaultAnisotropicFilter > 1.0f;
-				break;
+		if( RIIsTargetSelected( RI_DEVICE_API_VK ) ) {
+			VkSamplerCreateInfo info;
+			memset( &info, 0, sizeof( info ) );
+			info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+			switch( filter ) {
+				case 0: // IT_NOFILTERING
+					info.minFilter = VK_FILTER_NEAREST;
+					info.magFilter = VK_FILTER_NEAREST;
+					info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+					info.maxLod = 0.0f;
+					info.anisotropyEnable = VK_FALSE;
+					info.maxAnisotropy = 1.0f;
+					break;
+				case 1: // IT_DEPTH
+					info.minFilter = VK_FILTER_LINEAR;
+					info.magFilter = VK_FILTER_LINEAR;
+					info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+					info.maxLod = 0.0f;
+					info.anisotropyEnable = VK_FALSE;
+					info.maxAnisotropy = 1.0f;
+					break;
+				case 2: { // mipmapped, uses the default filter preset
+					const VkFilter filterMapping[] = { [IMAGE_FILTER_LINEAR] = VK_FILTER_LINEAR, [IMAGE_FILTER_NEAREST] = VK_FILTER_NEAREST };
+					const VkSamplerMipmapMode mapMapFilterMapping[] = { [IMAGE_FILTER_LINEAR] = VK_SAMPLER_MIPMAP_MODE_LINEAR, [IMAGE_FILTER_NEAREST] = VK_SAMPLER_MIPMAP_MODE_NEAREST };
+					info.minFilter = filterMapping[defaultFilterMin];
+					info.magFilter = filterMapping[defaultFilterMag];
+					info.mipmapMode = mapMapFilterMapping[defaultFilterMipMap];
+					info.maxLod = defaultMipMapped ? VK_LOD_CLAMP_NONE : 0.0f;
+					info.maxAnisotropy = (float)( defaultMipMapped ? max( 1, defaultAnisotropicFilter ) : 1 );
+					info.anisotropyEnable = ( defaultMipMapped && defaultAnisotropicFilter > 1 ) ? VK_TRUE : VK_FALSE;
+					break;
+				}
+				default: // 3: IT_NOMIPMAP
+					info.minFilter = VK_FILTER_LINEAR;
+					info.magFilter = VK_FILTER_LINEAR;
+					info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+					info.maxLod = 0.0f;
+					info.anisotropyEnable = VK_FALSE;
+					info.maxAnisotropy = 1.0f;
+					break;
 			}
-			default: // 3: IT_NOMIPMAP
-				info.minFilter = VK_FILTER_LINEAR;
-				info.magFilter = VK_FILTER_LINEAR;
-				info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-				info.maxAnisotropy = defaultAnisotropicFilter;
-				info.anisotropyEnable = defaultAnisotropicFilter > 1.0f;
-				break;
-		}
 
-		if( clamp ) {
-			info.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-			info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-			info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-		}
-		if( compare ) {
-			info.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
-			info.compareEnable = 1;
-		}
-
-		// The sampler-config hash is the sampler's stable identity cookie (folded into any descriptor
-		// built from it). Nudge off 0 so cookie 0 unambiguously marks an uninstantiated slot.
-		hash_t cookie = hash_data( HASH_INITIAL_VALUE, &info, sizeof( VkSamplerCreateInfo ) );
-		if( !cookie )
-			cookie = 1;
-
-		if( slot->cookie != cookie ) {
-			// First use of this category, or the global filter/anisotropy state changed since it was last
-			// built. Retire the previous handle through the frame free list so it is destroyed once the GPU is
-			// done with it (and at device shutdown) instead of leaking.
-			if( slot->vk.sampler ) {
-				struct RIFree_s freeEntry = { .type = RI_FREE_VK_SAMPLER, .vkSampler = slot->vk.sampler };
-				arrpush( RI_ACTIVE_FRAMESET()->freeList, freeEntry );
+			if( clamp ) {
+				info.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+				info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+				info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 			}
+			if( compare ) {
+				info.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+				info.compareEnable = VK_TRUE;
+			}
+
 			VK_WrapResult( vkCreateSampler( rsh.device.vk.device, &info, NULL, &slot->vk.sampler ) );
-			slot->cookie = cookie;
 		}
-		return slot;
-	}
 #endif
 #if ( DEVICE_IMPL_MTL )
-	if( RIIsTargetSelected( RI_DEVICE_API_MTL ) ) {
-		{
-			const unsigned cat = R_SamplerCategory( flags );
-			struct RISampler_s *slot = &samplerCache[cat];
-			const unsigned filter = cat & 0x3u;
-			const bool clamp = ( cat >> 2 ) & 0x1u;
-			const bool compare = ( cat >> 3 ) & 0x1u;
-
-			// Fold the category with the global filter/anisotropy state so a settings change rebuilds.
-			struct { unsigned cat; int fmin, fmag, fmip, aniso; } key = { cat, defaultFilterMin, defaultFilterMag, defaultFilterMipMap, defaultAnisotropicFilter };
-			hash_t cookie = hash_data( HASH_INITIAL_VALUE, &key, sizeof( key ) );
-			if( !cookie )
-				cookie = 1;
-
-			if( slot->cookie != cookie ) {
-				struct mtlc_sampler_descriptor sd = mtlc_sampler_descriptor_init();
-				// Every sampler here can end up encoded into a descriptor set's argument buffer, and one
-				// created without this has no handle to encode -- Metal validation rejects the encode.
-				mtlc_sampler_descriptor_set_support_argument_buffers( sd, true );
-				enum mtlc_sampler_min_mag_filter minF = MTLC_SAMPLER_MIN_MAG_FILTER_LINEAR;
-				enum mtlc_sampler_min_mag_filter magF = MTLC_SAMPLER_MIN_MAG_FILTER_LINEAR;
-				enum mtlc_sampler_mip_filter mipF = MTLC_SAMPLER_MIP_FILTER_LINEAR;
-				if( filter == 2 ) { // mipmapped: honour the user's GL_* filter preset
-					minF = ( defaultFilterMin == IMAGE_FILTER_NEAREST ) ? MTLC_SAMPLER_MIN_MAG_FILTER_NEAREST : MTLC_SAMPLER_MIN_MAG_FILTER_LINEAR;
-					magF = ( defaultFilterMag == IMAGE_FILTER_NEAREST ) ? MTLC_SAMPLER_MIN_MAG_FILTER_NEAREST : MTLC_SAMPLER_MIN_MAG_FILTER_LINEAR;
-					mipF = ( defaultFilterMipMap == IMAGE_FILTER_NEAREST ) ? MTLC_SAMPLER_MIP_FILTER_NEAREST : MTLC_SAMPLER_MIP_FILTER_LINEAR;
-				}
-				mtlc_sampler_descriptor_set_min_filter( sd, minF );
-				mtlc_sampler_descriptor_set_mag_filter( sd, magF );
-				mtlc_sampler_descriptor_set_mip_filter( sd, mipF );
-				const enum mtlc_sampler_address_mode addr = clamp ? MTLC_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : MTLC_SAMPLER_ADDRESS_MODE_REPEAT;
-				mtlc_sampler_descriptor_set_address_mode_s( sd, addr );
-				mtlc_sampler_descriptor_set_address_mode_t( sd, addr );
-				mtlc_sampler_descriptor_set_address_mode_r( sd, addr );
-				if( filter != 0 ) {
-					mtlc_uinteger aniso = (mtlc_uinteger)defaultAnisotropicFilter;
-					mtlc_sampler_descriptor_set_max_anisotropy( sd, aniso < 1 ? 1 : aniso );
-				}
-				if( filter == 2 )
-					mtlc_sampler_descriptor_set_lod_max_clamp( sd, 16.0f );
-				if( compare )
-					mtlc_sampler_descriptor_set_compare_function( sd, MTLC_COMPARE_FUNCTION_LESS_EQUAL );
-
-				struct mtlc_sampler_state st = mtlc_device_new_sampler_state( rsh.device.mtl.device, sd );
-				mtlc_sampler_descriptor_release( sd );
-				// Like the VK path, the previous handle is intentionally left alive: some descriptor snapshots
-				// are resolved only once and would dangle. Settings changes are rare.
-				slot->mtl.sampler = st.obj;
-				slot->cookie = cookie;
+		if( RIIsTargetSelected( RI_DEVICE_API_MTL ) ) {
+			struct mtlc_sampler_descriptor sd = mtlc_sampler_descriptor_init();
+			// Every sampler here can end up encoded into a descriptor set's argument buffer, and one
+			// created without this has no handle to encode -- Metal validation rejects the encode.
+			mtlc_sampler_descriptor_set_support_argument_buffers( sd, true );
+			enum mtlc_sampler_min_mag_filter minF = MTLC_SAMPLER_MIN_MAG_FILTER_LINEAR;
+			enum mtlc_sampler_min_mag_filter magF = MTLC_SAMPLER_MIN_MAG_FILTER_LINEAR;
+			enum mtlc_sampler_mip_filter mipF = MTLC_SAMPLER_MIP_FILTER_NEAREST;
+			if( filter == 0 ) { // IT_NOFILTERING
+				minF = MTLC_SAMPLER_MIN_MAG_FILTER_NEAREST;
+				magF = MTLC_SAMPLER_MIN_MAG_FILTER_NEAREST;
+				mipF = MTLC_SAMPLER_MIP_FILTER_NEAREST;
+			} else if( filter == 2 ) { // mipmapped: honour the user's GL_* filter preset
+				minF = ( defaultFilterMin == IMAGE_FILTER_NEAREST ) ? MTLC_SAMPLER_MIN_MAG_FILTER_NEAREST : MTLC_SAMPLER_MIN_MAG_FILTER_LINEAR;
+				magF = ( defaultFilterMag == IMAGE_FILTER_NEAREST ) ? MTLC_SAMPLER_MIN_MAG_FILTER_NEAREST : MTLC_SAMPLER_MIN_MAG_FILTER_LINEAR;
+				mipF = ( defaultFilterMipMap == IMAGE_FILTER_NEAREST ) ? MTLC_SAMPLER_MIP_FILTER_NEAREST : MTLC_SAMPLER_MIP_FILTER_LINEAR;
 			}
-			return slot;
+			mtlc_sampler_descriptor_set_min_filter( sd, minF );
+			mtlc_sampler_descriptor_set_mag_filter( sd, magF );
+			mtlc_sampler_descriptor_set_mip_filter( sd, mipF );
+			const enum mtlc_sampler_address_mode addr = clamp ? MTLC_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : MTLC_SAMPLER_ADDRESS_MODE_REPEAT;
+			mtlc_sampler_descriptor_set_address_mode_s( sd, addr );
+			mtlc_sampler_descriptor_set_address_mode_t( sd, addr );
+			mtlc_sampler_descriptor_set_address_mode_r( sd, addr );
+			if( filter == 2 ) {
+				const mtlc_uinteger aniso = (mtlc_uinteger)( defaultMipMapped ? max( 1, defaultAnisotropicFilter ) : 1 );
+				mtlc_sampler_descriptor_set_max_anisotropy( sd, aniso );
+				mtlc_sampler_descriptor_set_lod_max_clamp( sd, defaultMipMapped ? 16.0f : 0.0f );
+			} else {
+				mtlc_sampler_descriptor_set_max_anisotropy( sd, 1 );
+				mtlc_sampler_descriptor_set_lod_max_clamp( sd, 0.0f );
+			}
+			if( compare )
+				mtlc_sampler_descriptor_set_compare_function( sd, MTLC_COMPARE_FUNCTION_LESS_EQUAL );
+
+			struct mtlc_sampler_state st = mtlc_device_new_sampler_state( rsh.device.mtl.device, sd );
+			mtlc_sampler_descriptor_release( sd );
+			slot->mtl.sampler = st.obj;
 		}
-	}
 #endif
-	return NULL;
+#if ( DEVICE_IMPL_D3D12 )
+		if( RIIsTargetSelected( RI_DEVICE_API_D3D12 ) ) {
+			struct RID3D12SamplerDesc_s desc = { 0 };
+			desc.clamp = clamp;
+			desc.compareLessEqual = compare;
+			if( filter == 0 ) { // IT_NOFILTERING
+				desc.nearestMin = true;
+				desc.nearestMag = true;
+				desc.nearestMip = true;
+				desc.maxLod = 0.0f;
+				desc.maxAnisotropy = 1.0f;
+			} else if( filter == 2 ) { // mipmapped, uses the default filter preset
+				desc.nearestMin = ( defaultFilterMin == IMAGE_FILTER_NEAREST );
+				desc.nearestMag = ( defaultFilterMag == IMAGE_FILTER_NEAREST );
+				desc.nearestMip = ( defaultFilterMipMap == IMAGE_FILTER_NEAREST );
+				desc.maxLod = defaultMipMapped ? 16.0f : 0.0f;
+				desc.maxAnisotropy = (float)( defaultMipMapped ? max( 1, defaultAnisotropicFilter ) : 1 );
+			} else { // 1: IT_DEPTH, 3: IT_NOMIPMAP
+				desc.nearestMin = false;
+				desc.nearestMag = false;
+				desc.nearestMip = true;
+				desc.maxLod = 0.0f;
+				desc.maxAnisotropy = 1.0f;
+			}
+			if( RI_D3D12_InitSampler( &rsh.device, &desc, slot ) != RI_SUCCESS )
+				ri.Com_Error( ERR_FATAL, "D3D12: could not create a sampler" );
+		}
+#endif
+		samplerConfigHash[cat] = configHash;
+		slot->cookie = ++samplerCookieGen;
+	}
+	return slot;
 }
 
 static void __RefreshSamplerDescriptors()
 {
 	image_t *glt;
 	size_t i;
-	for( i = 1, glt = images; i < MAX_GLIMAGES; i++, glt++ ) {
+	for( i = 0, glt = images; i < MAX_GLIMAGES; i++, glt++ ) {
 		if( RI_IsEmptyDescriptor( &glt->binding ) ) {
 			continue;
 		}
-		// Re-resolve every live image so anisotropy changes reach IT_NOMIPMAP samplers too (they bake
-		// anisotropy); IT_NOFILTERING re-resolves are a cheap no-op (its category never changes).
 		glt->samplerBinding = RIDescriptorSampler( &rsh.device, R_ResolveSamplerDescriptor( glt->flags ) );
+	}
+	if( !RI_IsEmptyDescriptor( &rsh.postProcessingSampler ) ) {
+		rsh.postProcessingSampler = RIDescriptorSampler( &rsh.device, R_ResolveSamplerDescriptor( IT_NOMIPMAP | IT_CLAMP ) );
+	}
+	if( !RI_IsEmptyDescriptor( &rsh.shadowSamplerDescriptor ) ) {
+		rsh.shadowSamplerDescriptor = RIDescriptorSampler( &rsh.device, R_ResolveSamplerDescriptor( IT_DEPTHCOMPARE | IT_SPECIAL | IT_DEPTH ) );
 	}
 }
 
@@ -293,12 +306,13 @@ void R_TextureMode( char *string )
 	static struct {
 		char *name;
 		int min, mag, mip;
-	} modes[] = { { "GL_NEAREST", IMAGE_FILTER_NEAREST, IMAGE_FILTER_NEAREST, IMAGE_FILTER_LINEAR },
-				  { "GL_LINEAR", IMAGE_FILTER_LINEAR, IMAGE_FILTER_LINEAR, IMAGE_FILTER_LINEAR },
-				  { "GL_NEAREST_MIPMAP_NEAREST", IMAGE_FILTER_NEAREST, IMAGE_FILTER_NEAREST, IMAGE_FILTER_NEAREST },
-				  { "GL_LINEAR_MIPMAP_NEAREST", IMAGE_FILTER_LINEAR, IMAGE_FILTER_LINEAR, IMAGE_FILTER_NEAREST },
-				  { "GL_NEAREST_MIPMAP_LINEAR", IMAGE_FILTER_NEAREST, IMAGE_FILTER_NEAREST, IMAGE_FILTER_LINEAR },
-				  { "GL_LINEAR_MIPMAP_LINEAR", IMAGE_FILTER_LINEAR, IMAGE_FILTER_LINEAR, IMAGE_FILTER_LINEAR } };
+		bool mipMapped;
+	} modes[] = { { "GL_NEAREST", IMAGE_FILTER_NEAREST, IMAGE_FILTER_NEAREST, IMAGE_FILTER_NEAREST, false },
+				  { "GL_LINEAR", IMAGE_FILTER_LINEAR, IMAGE_FILTER_LINEAR, IMAGE_FILTER_NEAREST, false },
+				  { "GL_NEAREST_MIPMAP_NEAREST", IMAGE_FILTER_NEAREST, IMAGE_FILTER_NEAREST, IMAGE_FILTER_NEAREST, true },
+				  { "GL_LINEAR_MIPMAP_NEAREST", IMAGE_FILTER_LINEAR, IMAGE_FILTER_LINEAR, IMAGE_FILTER_NEAREST, true },
+				  { "GL_NEAREST_MIPMAP_LINEAR", IMAGE_FILTER_NEAREST, IMAGE_FILTER_NEAREST, IMAGE_FILTER_LINEAR, true },
+				  { "GL_LINEAR_MIPMAP_LINEAR", IMAGE_FILTER_LINEAR, IMAGE_FILTER_LINEAR, IMAGE_FILTER_LINEAR, true } };
 
 	size_t i = 0;
 	for( i = 0; i < Q_ARRAY_COUNT( modes ); i++ ) {
@@ -314,12 +328,14 @@ void R_TextureMode( char *string )
 	defaultFilterMin = modes[i].min;
 	defaultFilterMag = modes[i].mag;
 	defaultFilterMipMap = modes[i].mip;
+	defaultMipMapped = modes[i].mipMapped;
 	__RefreshSamplerDescriptors();
 }
 
 void R_AnisotropicFilter( int value )
 {
-	defaultAnisotropicFilter = bound( 1, value, rsh.device.physicalAdapter.samplerAnisotropyMax );
+	const int maxAniso = max( 1, (int)rsh.device.physicalAdapter.samplerAnisotropyMax );
+	defaultAnisotropicFilter = bound( 1, value, maxAniso );
 	__RefreshSamplerDescriptors();
 }
 
@@ -829,7 +845,7 @@ static bool __R_LoadKTX( image_t *image, const char *pathname )
 	const enum RI_Format_e dstFormat = __R_GetImageFormat( image );
 	const uint32_t numberOfFaces = R_KTXGetNumberFaces( &ktxContext );
 	const uint16_t minMipSize = __R_calculateMipMapLevel( image->flags, R_KTXWidth( &ktxContext ), R_KTXHeight( &ktxContext ), image->minmipsize );
-	const uint16_t numberOfMipLevels = R_KTXIsCompressed( &ktxContext ) ? 1 : min( minMipSize, R_KTXGetNumberMips( &ktxContext ) );
+	const uint16_t numberOfMipLevels = min( minMipSize, R_KTXGetNumberMips( &ktxContext ) );
 	image->mipNum = numberOfMipLevels;
 	image->layers = ( image->flags & IT_CUBEMAP ) ? 6 : 1;
 
@@ -865,7 +881,7 @@ static bool __R_LoadKTX( image_t *image, const char *pathname )
 			VmaAllocationCreateInfo mem_reqs = { 0 };
 			mem_reqs.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 
-			if( !VK_WrapResult( vmaCreateImage( rsh.device.vk.vmaAllocator, &info, &mem_reqs, &image->handle.vk.image, &image->vk.vmaAlloc, NULL ) ) ) {
+			if( !VK_WrapResult( vmaCreateImage( rsh.device.vk.vmaAllocator, &info, &mem_reqs, &image->handle.vk.image, &image->handle.vk.allocation, NULL ) ) ) {
 				goto error;
 			}
 			if( vkSetDebugUtilsObjectNameEXT ) {
@@ -896,10 +912,10 @@ static bool __R_LoadKTX( image_t *image, const char *pathname )
 		}
 	}
 #endif
-#if ( DEVICE_IMPL_MTL )
-	if( RIIsTargetSelected( RI_DEVICE_API_MTL ) ) {
+#if ( DEVICE_IMPL_MTL || DEVICE_IMPL_D3D12 )
+	if( !RIIsTargetSelected( RI_DEVICE_API_VK ) ) {
 		{
-			__R_CreateMTLTexture( image, dstFormat, numberOfMipLevels, image->width, image->height );
+			__R_CreateNativeTexture( image, dstFormat, numberOfMipLevels, image->width, image->height );
 			image->binding = RIDescriptorSampledImage( &rsh.device, &image->view, RI_RESOURCE_STATE_SHADER_RESOURCE );
 			image->samplerBinding = RIDescriptorSampler( &rsh.device, R_ResolveSamplerDescriptor( image->flags ) );
 			assert( !RI_IsEmptyDescriptor( &image->samplerBinding ) );
@@ -909,12 +925,14 @@ static bool __R_LoadKTX( image_t *image, const char *pathname )
 
 	if( R_KTXIsCompressed( &ktxContext ) ) {
 		struct texture_buf_s uncomp = { 0 };
-		for( size_t faceIdx = 0; faceIdx < numFaces; ++faceIdx ) {
-			struct texture_buf_s *tex = R_KTXResolveBuffer( &ktxContext, 0, faceIdx, 0 );
-			struct texture_buf_desc_s desc = { .width = tex->width, .height = tex->height, .def = R_BaseFormatDef( R_FORMAT_RGB8_UNORM ), .alignment = 1 };
-			T_ReallocTextureBuf( &uncomp, &desc );
-			DecompressETC1( tex->buffer, tex->width, tex->height, uncomp.buffer, false );
-			__R_CopyTextureDataTexture( image, faceIdx, 0, 0, 0, uncomp.width, uncomp.height, R_FORMAT_RGB8_UNORM, uncomp.buffer );
+		for( uint16_t mipIndex = 0; mipIndex < numberOfMipLevels; mipIndex++ ) {
+			for( size_t faceIdx = 0; faceIdx < numFaces; ++faceIdx ) {
+				struct texture_buf_s *tex = R_KTXResolveBuffer( &ktxContext, mipIndex, faceIdx, 0 );
+				struct texture_buf_desc_s desc = { .width = tex->width, .height = tex->height, .def = R_BaseFormatDef( R_FORMAT_RGB8_UNORM ), .alignment = 4 };
+				T_ReallocTextureBuf( &uncomp, &desc );
+				DecompressETC1( tex->buffer, tex->width, tex->height, uncomp.buffer, false );
+				__R_CopyTextureDataTexture( image, faceIdx, mipIndex, 0, 0, uncomp.width, uncomp.height, R_FORMAT_RGB8_UNORM, uncomp.buffer, uncomp.rowPitch, RI_RESOURCE_STATE_SHADER_RESOURCE );
+			}
 		}
 		T_FreeTextureBuf( &uncomp );
 		image->samples = 3;
@@ -944,11 +962,12 @@ static bool __R_LoadKTX( image_t *image, const char *pathname )
 					T_SwizzleInplace( texBuffer, swizzleChannel );
 				}
 
-				__R_CopyTextureDataTexture( image, faceIndex, mipIndex, 0, 0, texBuffer->width, texBuffer->height, definition->format, texBuffer->buffer );
+				__R_CopyTextureDataTexture( image, faceIndex, mipIndex, 0, 0, texBuffer->width, texBuffer->height, definition->format, texBuffer->buffer, texBuffer->rowPitch, RI_RESOURCE_STATE_SHADER_RESOURCE );
 			}
 		}
 	}
 
+	image->uploadedLayers = ( 1u << image->layers ) - 1;
 	R_KTXFreeContext( &ktxContext );
 	R_FreeFile( buffer );
 	R_DeferDataSync();
@@ -1016,41 +1035,61 @@ static enum RI_Format_e __R_GetImageFormat( struct image_s *image )
 	return RI_FORMAT_RGBA8_UNORM;
 }
 
-#if ( DEVICE_IMPL_MTL )
-// Shared Metal texture creation for every sampled-image path (R_LoadImage, R_ReplaceImage,
-// R_FindImage, __R_LoadKTX) — the Metal counterpart of the per-site Vulkan vmaCreateImage blocks.
-// TODO(metal): usage beyond sampled and 2D-array textures are deferred. Upload is a direct
-// replaceRegion (Milestone D), which requires non-Private storage: Shared on unified memory,
-// Managed on discrete.
-static void __R_CreateMTLTexture( struct image_s *image, enum RI_Format_e destFormat, uint32_t mipLevels, int width, int height )
+#if ( DEVICE_IMPL_MTL || DEVICE_IMPL_D3D12 )
+// Shared Metal and D3D12 texture creation for every sampled-image path (R_LoadImage, R_ReplaceImage,
+// R_FindImage, __R_LoadKTX) — the counterpart of the per-site Vulkan vmaCreateImage blocks.
+// TODO(metal): usage beyond sampled and 2D-array textures are deferred. The uploader blits into these, so
+// they can be GPU-only.
+static void __R_CreateNativeTexture( struct image_s *image, enum RI_Format_e destFormat, uint32_t mipLevels, int width, int height )
 {
 	image->handle.cookie = hash_random();
 	image->view.cookie = hash_random();
-	struct mtlc_texture_descriptor td = mtlc_texture_descriptor_texture_2d( RIFormatToMTL( destFormat ), width, height, mipLevels > 1 );
-	// A cubemap is the same square 2D descriptor retyped to Cube; its 6 faces are addressed as slices
-	// 0..5 by the per-face replaceRegion upload loop (mirrors the Vulkan CUBE view/arrayLayers=6).
-	if( image->flags & IT_CUBEMAP )
-		mtlc_texture_descriptor_set_texture_type( td, MTLC_TEXTURE_TYPE_CUBE );
-	// Allocate exactly the levels we upload (mirrors the Vulkan info.mipLevels). The mipmapped: flag above
-	// would otherwise allocate a full floor(log2(max))+1 chain, leaving the smallest levels uninitialized.
-	mtlc_texture_descriptor_set_mipmap_level_count( td, mipLevels );
-	mtlc_texture_descriptor_set_usage( td, MTLC_TEXTURE_USAGE_SHADER_READ );
-	// Managed is the canonical replaceRegion target on macOS (Apple Silicon + discrete). Shared textures
-	// do not reliably reflect CPU replaceRegion writes here, so use Managed for all CPU-uploaded textures.
-	mtlc_texture_descriptor_set_storage_mode( td, MTLC_STORAGE_MODE_MANAGED );
-	struct mtlc_texture tex = mtlc_device_new_texture( rsh.device.mtl.device, td );
-	if( mtlc_texture_is_nil( tex ) )
-		ri.Com_Printf( S_COLOR_YELLOW "Metal: texture create failed '%s' (%dx%d fmt=%d)\n", image->name.buf, width, height, (int)RIFormatToMTL( destFormat ) );
-	image->handle.mtl.texture = tex;
-	image->handle.mtl.fmt = RIFormatToMTL( destFormat );
-	image->view.mtl.texture = tex; // view == texture for the basic 2D case
+#if ( DEVICE_IMPL_MTL )
+	if( RIIsTargetSelected( RI_DEVICE_API_MTL ) ) {
+		struct mtlc_texture_descriptor td = mtlc_texture_descriptor_texture_2d( RIFormatToMTL( destFormat ), width, height, mipLevels > 1 );
+		// A cubemap is the same square 2D descriptor retyped to Cube; its 6 faces are addressed as slices
+		// 0..5 by the per-face upload loop (mirrors the Vulkan CUBE view/arrayLayers=6).
+		if( image->flags & IT_CUBEMAP )
+			mtlc_texture_descriptor_set_texture_type( td, MTLC_TEXTURE_TYPE_CUBE );
+		// Allocate exactly the levels we upload (mirrors the Vulkan info.mipLevels). The mipmapped: flag above
+		// would otherwise allocate a full floor(log2(max))+1 chain, leaving the smallest levels uninitialized.
+		mtlc_texture_descriptor_set_mipmap_level_count( td, mipLevels );
+		mtlc_texture_descriptor_set_usage( td, MTLC_TEXTURE_USAGE_SHADER_READ );
+		mtlc_texture_descriptor_set_storage_mode( td, MTLC_STORAGE_MODE_PRIVATE );
+		struct mtlc_texture tex = mtlc_device_new_texture( rsh.device.mtl.device, td );
+		if( mtlc_texture_is_nil( tex ) )
+			ri.Com_Printf( S_COLOR_YELLOW "Metal: texture create failed '%s' (%dx%d fmt=%d)\n", image->name.buf, width, height, (int)RIFormatToMTL( destFormat ) );
+		image->handle.mtl.texture = tex;
+		image->handle.mtl.fmt = RIFormatToMTL( destFormat );
+		image->view.mtl.texture = tex; // view == texture for the basic 2D case
+	}
+#endif
+#if ( DEVICE_IMPL_D3D12 )
+	if( RIIsTargetSelected( RI_DEVICE_API_D3D12 ) ) {
+		const bool cube = ( image->flags & IT_CUBEMAP ) != 0;
+		const struct RID3D12TextureDesc_s desc = {
+			.width = (uint32_t)width,
+			.height = (uint32_t)height,
+			.format = destFormat,
+			.usage = RI_USAGE_SHADER_RESOURCE,
+			.mipNum = (uint16_t)mipLevels,
+			.layerNum = cube ? 6 : 1,
+			.cube = cube,
+			.name = image->name.buf,
+		};
+		if( RI_D3D12_InitTexture( &rsh.device, &desc, &image->handle ) != RI_SUCCESS || RI_D3D12_InitTextureView( &rsh.device, &image->handle, -1, &image->view ) != RI_SUCCESS )
+			ri.Com_Printf( S_COLOR_YELLOW "D3D12: texture create failed '%s' (%dx%d fmt=%d)\n", image->name.buf, width, height, (int)destFormat );
+	}
+#endif
 }
 #endif
 
-static void __R_CopyTextureDataTexture( struct image_s *image, int layer, int mipOffset, int x, int y, int w, int h, enum RI_Format_e srcFormat, uint8_t *data )
+// Records the upload of one mip of one layer, leaving it in postState.
+static void __R_CopyTextureDataTexture( struct image_s *image, int layer, int mipOffset, int x, int y, int w, int h, enum RI_Format_e srcFormat, uint8_t *data, size_t srcRowPitch, uint32_t postState )
 {
 	const struct RIFormatProps_s *srcDef = GetRIFormatProps( srcFormat );
 	const struct RIFormatProps_s *destDef = GetRIFormatProps( __R_GetImageFormat( image ) );
+	const size_t rowPitchBytes = ( srcRowPitch > 0 ) ? srcRowPitch : ( (size_t)w * srcDef->stride );
 	struct RIResourceTextureTransaction_s uploadDesc = { .target = image->handle,
 														 .sliceNum = h,
 														 .rowPitch = w * destDef->stride,
@@ -1063,39 +1102,47 @@ static void __R_CopyTextureDataTexture( struct image_s *image, int layer, int mi
 														 .height = h,
 														 .format = __R_GetImageFormat( image ) };
 
-#if ( DEVICE_IMPL_VULKAN )
-	if( RIIsTargetSelected( RI_DEVICE_API_VK ) ) {
-		{
-			uploadDesc.vk.post_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-			uploadDesc.vk.post_stage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-			uploadDesc.vk.post_access = VK_ACCESS_2_SHADER_READ_BIT;
-		}
-	}
-#endif
-
-	// uploadDesc.postBarrier.vk.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	// uploadDesc.postBarrier.vk.stage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-	// uploadDesc.postBarrier.vk.access = VK_ACCESS_2_SHADER_READ_BIT;
+	// A partial update has to keep the texels around it, so only a full overwrite may discard. Either way an
+	// earlier frame may still be sampling a layer that was uploaded before.
+	const bool live = ( image->uploadedLayers & ( 1u << layer ) ) != 0;
+	const bool full = x == 0 && y == 0 && w == Q_MAX( image->width >> mipOffset, 1 ) && h == Q_MAX( image->height >> mipOffset, 1 );
+	uploadDesc.currentState = ( live && !full ) ? RI_RESOURCE_STATE_SHADER_RESOURCE : RI_RESOURCE_STATE_UNDEFINED;
+	uploadDesc.currentStages = live ? RI_BARRIER_STAGE_FRAGMENT : RI_BARRIER_STAGE_NONE;
+	uploadDesc.postState = postState;
+	uploadDesc.postStages = RI_BARRIER_STAGE_FRAGMENT;
 
 	RI_ResourceBeginCopyTexture( &rsh.device, &rsh.uploader, &uploadDesc );
 	for( size_t slice = 0; uploadDesc.mapped.data && slice < uploadDesc.height; slice++ ) {
 		const size_t dstRowStart = uploadDesc.alignRowPitch * slice;
+		const size_t srcRowStart = rowPitchBytes * slice;
 		memset( &( (uint8_t *)uploadDesc.mapped.data )[dstRowStart], 255, uploadDesc.rowPitch );
 		for( size_t column = 0; column < uploadDesc.width; column++ ) {
+			const size_t srcPixel = srcRowStart + ( column * srcDef->stride );
 			switch( srcFormat ) {
 				case RI_FORMAT_L8_A8_UNORM: {
-					const uint8_t luminance = data[( uploadDesc.width * srcDef->stride * slice ) + ( column * srcDef->stride )];
-					const uint8_t alpha = data[( uploadDesc.width * srcDef->stride * slice ) + ( column * srcDef->stride ) + 1];
+					const uint8_t luminance = data[srcPixel];
+					const uint8_t alpha = data[srcPixel + 1];
 					uint8_t color[4] = { luminance, luminance, luminance, alpha };
+					memcpy( &( (uint8_t *)uploadDesc.mapped.data )[dstRowStart + ( destDef->stride * column )], color, Q_MIN( sizeof( color ), destDef->stride ) );
+					break;
+				}
+				case RI_FORMAT_RG8_UNORM: {
+					uint8_t color[4] = { data[srcPixel], data[srcPixel + 1], 0, 255 };
+					memcpy( &( (uint8_t *)uploadDesc.mapped.data )[dstRowStart + ( destDef->stride * column )], color, Q_MIN( sizeof( color ), destDef->stride ) );
+					break;
+				}
+				case RI_FORMAT_L8_UNORM: {
+					const uint8_t lum = data[srcPixel];
+					uint8_t color[4] = { lum, lum, lum, 255 };
 					memcpy( &( (uint8_t *)uploadDesc.mapped.data )[dstRowStart + ( destDef->stride * column )], color, Q_MIN( sizeof( color ), destDef->stride ) );
 					break;
 				}
 				case RI_FORMAT_A8_UNORM:
 				case RI_FORMAT_R8_UNORM: {
-					const uint8_t c1 = data[( uploadDesc.width * srcDef->stride * slice ) + ( column * srcDef->stride )];
+					const uint8_t c1 = data[srcPixel];
 					uint8_t color[4]; //= { c1, c1, c1, c1 };
 					if( image->flags & IT_ALPHAMASK ) {
-						color[0] = color[1] = color[2] = 0.0f;
+						color[0] = color[1] = color[2] = 0;
 						color[3] = c1;
 					} else {
 						color[0] = color[1] = color[2] = c1;
@@ -1105,7 +1152,7 @@ static void __R_CopyTextureDataTexture( struct image_s *image, int layer, int mi
 					break;
 				}
 				default:
-					memcpy( &( (uint8_t *)uploadDesc.mapped.data )[dstRowStart + ( destDef->stride * column )], &data[( uploadDesc.width * srcDef->stride * slice ) + ( column * srcDef->stride )],
+					memcpy( &( (uint8_t *)uploadDesc.mapped.data )[dstRowStart + ( destDef->stride * column )], &data[srcPixel],
 							min( srcDef->stride, destDef->stride ) );
 					break;
 			}
@@ -1114,11 +1161,54 @@ static void __R_CopyTextureDataTexture( struct image_s *image, int layer, int mi
 	RI_ResourceEndCopyTexture( &rsh.device, &rsh.uploader, &uploadDesc );
 }
 
+// Uploads a rectangle of one layer and refreshes the mips below it. data is used as scratch and comes back
+// overwritten.
+static void __R_UploadMipChain( struct image_s *image, int layer, int x, int y, int width, int height, int samples, enum RI_Format_e srcFormat, uint8_t *data, size_t srcRowPitch )
+{
+	// the GPU rebuilds whole levels, so a sub-rectangle stays on the CPU path
+	const bool full = x == 0 && y == 0 && width == image->width && height == image->height;
+	const bool gpuMips = r_gpuMips->integer && full && image->mipNum > 1 && RI_FormatSupportsMipGeneration( &rsh.device, __R_GetImageFormat( image ) );
+
+	if( gpuMips ) {
+		__R_CopyTextureDataTexture( image, layer, 0, 0, 0, width, height, srcFormat, data, srcRowPitch, RI_RESOURCE_STATE_COPY_DST );
+		RI_ResourceGenerateMips( &rsh.device, &rsh.uploader, &( struct RIGenerateMipsDesc_s ){
+			.target = image->handle,
+			.width = width,
+			.height = height,
+			.mipNum = image->mipNum,
+			.arrayOffset = layer,
+			.currentState = RI_RESOURCE_STATE_COPY_DST,
+			.currentStages = RI_BARRIER_STAGE_COPY,
+			.postState = RI_RESOURCE_STATE_SHADER_RESOURCE,
+			.postStages = RI_BARRIER_STAGE_FRAGMENT,
+		} );
+	} else {
+		int w = width, h = height;
+		for( int i = 0; i < image->mipNum; i++ ) {
+			__R_CopyTextureDataTexture( image, layer, i, x >> i, y >> i, w, h, srcFormat, data, ( i == 0 ) ? srcRowPitch : 0, RI_RESOURCE_STATE_SHADER_RESOURCE );
+			if( i + 1 < image->mipNum )
+				R_MipMap( data, w, h, samples, 1 );
+			w = Q_MAX( w >> 1, 1 );
+			h = Q_MAX( h >> 1, 1 );
+		}
+	}
+	image->uploadedLayers |= 1u << layer;
+}
+
 static uint16_t __R_calculateMipMapLevel( int flags, int width, int height, uint32_t minMipSize )
 {
 	if( flags & IT_NOMIPMAP )
 		return 1;
-	return max( 1, (int)ceil( log2( max( width, height ) ) ) );
+	uint32_t w = ( width > 0 ) ? (uint32_t)width : 1u;
+	uint32_t h = ( height > 0 ) ? (uint32_t)height : 1u;
+	uint16_t levels = 1;
+	const uint32_t minDim = ( minMipSize > 1 ) ? minMipSize : 1u;
+	while( ( w > 1 || h > 1 ) && ( w >> 1 ) >= minDim && ( h >> 1 ) >= minDim ) {
+		w >>= 1;
+		h >>= 1;
+		levels++;
+	}
+	return levels;
 }
 
 struct image_s *R_LoadImage( const char *name, uint8_t **pic, int width, int height, int flags, int minmipsize, int tags, int samples )
@@ -1171,7 +1261,7 @@ struct image_s *R_LoadImage( const char *name, uint8_t **pic, int width, int hei
 
 		VmaAllocationCreateInfo memCreateInfo = { 0 };
 		memCreateInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-		if( !VK_WrapResult( vmaCreateImage( rsh.device.vk.vmaAllocator, &info, &memCreateInfo, &image->handle.vk.image, &image->vk.vmaAlloc, NULL ) ) ) {
+		if( !VK_WrapResult( vmaCreateImage( rsh.device.vk.vmaAllocator, &info, &memCreateInfo, &image->handle.vk.image, &image->handle.vk.allocation, NULL ) ) ) {
 			ri.Com_Printf( S_COLOR_YELLOW "Failed to Create Image: %s\n", image->name.buf );
 			__FreeImage( image );
 			image = NULL;
@@ -1200,9 +1290,9 @@ struct image_s *R_LoadImage( const char *name, uint8_t **pic, int width, int hei
 		VK_WrapResult( vkCreateImageView( rsh.device.vk.device, &createInfo, NULL, &image->view.vk.image ) );
 	}
 #endif
-#if ( DEVICE_IMPL_MTL )
-	if( RIIsTargetSelected( RI_DEVICE_API_MTL ) ) {
-		__R_CreateMTLTexture( image, destFormat, mipLevels, image->width, image->height );
+#if ( DEVICE_IMPL_MTL || DEVICE_IMPL_D3D12 )
+	if( !RIIsTargetSelected( RI_DEVICE_API_VK ) ) {
+		__R_CreateNativeTexture( image, destFormat, mipLevels, image->width, image->height );
 	}
 #endif
 	image->binding = RIDescriptorSampledImage( &rsh.device, &image->view, RI_RESOURCE_STATE_SHADER_RESOURCE );
@@ -1224,20 +1314,7 @@ struct image_s *R_LoadImage( const char *name, uint8_t **pic, int width, int hei
 				buf = tmpBuffer;
 			}
 
-			uint32_t w = width;
-			uint32_t h = height;
-			for( size_t i = 0; i < mipLevels; i++ ) {
-				__R_CopyTextureDataTexture( image, index, i, 0, 0, w, h, srcFormat, buf );
-				R_MipMap( buf, w, h, samples, 1 );
-				w >>= 1;
-				h >>= 1;
-				if( w == 0 ) {
-					w = 1;
-				}
-				if( h == 0 ) {
-					h = 1;
-				}
-			}
+			__R_UploadMipChain( image, index, 0, 0, width, height, samples, srcFormat, buf, 0 );
 		}
 	}
 	arrfree( tmpBuffer );
@@ -1245,9 +1322,9 @@ struct image_s *R_LoadImage( const char *name, uint8_t **pic, int width, int hei
 	// Confirm the full GPU upload landed: valid backend handle + the mip/face counts we intended to fill.
 	// Gated on `developer` (Com_DPrintf) so it is silent in normal play. Enable with `developer 1`.
 	bool __handleValid = true;
-#if ( DEVICE_IMPL_MTL )
-	if( RIIsTargetSelected( RI_DEVICE_API_MTL ) ) {
-		__handleValid = !mtlc_texture_is_nil( image->handle.mtl.texture );
+#if ( DEVICE_IMPL_MTL || DEVICE_IMPL_D3D12 )
+	if( !RIIsTargetSelected( RI_DEVICE_API_VK ) ) {
+		__handleValid = IsRITextureValid( &image->handle );
 	}
 #endif
 #if ( DEVICE_IMPL_VULKAN )
@@ -1318,15 +1395,6 @@ image_t *R_InitCubemapTexture( image_t **texture, const char *name, int id,
 			*texture = NULL;
 			return NULL;
 		}
-
-#if ( DEVICE_IMPL_VULKAN )
-		if( RIIsTargetSelected( RI_DEVICE_API_VK ) ) {
-			// image_t convention: the VMA allocation lives in image->vk.vmaAlloc (see R_LoadImage),
-			// so move it out of handle.vk.allocation to keep __FreeGPUImageData's deferred frees whole.
-			image->vk.vmaAlloc = image->handle.vk.allocation;
-			memset( &image->handle.vk.allocation, 0, sizeof( image->handle.vk.allocation ) );
-		}
-#endif
 	}
 
 	image->binding = RIDescriptorSampledImage( &rsh.device, &image->view, RI_RESOURCE_STATE_SHADER_RESOURCE );
@@ -1402,6 +1470,7 @@ void R_ReplaceImage( image_t *image, uint8_t **pic, int width, int height, int f
 	if( image->width != width || image->height != height || image->samples != samples || image->mipNum != mipNum ) {
 		// struct frame_cmd_buffer_s *cmd = R_ActiveFrameCmd();
 		__FreeGPUImageData( image );
+		image->uploadedLayers = 0;
 		enum RI_Format_e destFormat = __R_GetImageFormat( image );
 #if ( DEVICE_IMPL_VULKAN )
 		if( RIIsTargetSelected( RI_DEVICE_API_VK ) ) {
@@ -1429,7 +1498,7 @@ void R_ReplaceImage( image_t *image, uint8_t **pic, int width, int height, int f
 			VK_ConfigureImageQueueFamilies( &info, rsh.device.queues, RI_QUEUE_LEN, queueFamilies, RI_QUEUE_LEN );
 			VmaAllocationCreateInfo mem_reqs = { 0 };
 			mem_reqs.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-			if( !VK_WrapResult( vmaCreateImage( rsh.device.vk.vmaAllocator, &info, &mem_reqs, &image->handle.vk.image, &image->vk.vmaAlloc, NULL ) ) ) {
+			if( !VK_WrapResult( vmaCreateImage( rsh.device.vk.vmaAllocator, &info, &mem_reqs, &image->handle.vk.image, &image->handle.vk.allocation, NULL ) ) ) {
 				ri.Com_Printf( S_COLOR_YELLOW "Failed to Create Image: %s\n", image->name.buf );
 				__FreeImage( image );
 				image = NULL;
@@ -1451,6 +1520,7 @@ void R_ReplaceImage( image_t *image, uint8_t **pic, int width, int height, int f
 			createInfo.subresourceRange = subresource;
 			createInfo.image = image->handle.vk.image;
 
+			image->flags = flags;
 			image->handle.cookie = hash_random();
 			image->view.cookie = hash_random();
 			VK_WrapResult( vkCreateImageView( rsh.device.vk.device, &createInfo, NULL, &image->view.vk.image ) );
@@ -1461,16 +1531,19 @@ void R_ReplaceImage( image_t *image, uint8_t **pic, int width, int height, int f
 			// RI_VK_InitImageView( &rsh.device, &createInfo, &image->binding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE );
 		}
 #endif
-#if ( DEVICE_IMPL_MTL )
-		if( RIIsTargetSelected( RI_DEVICE_API_MTL ) ) {
+#if ( DEVICE_IMPL_MTL || DEVICE_IMPL_D3D12 )
+		if( !RIIsTargetSelected( RI_DEVICE_API_VK ) ) {
 			// The IT_CUBEMAP retype inside the helper keys off image->flags, which is only assigned below —
 			// sync it first so a flat->cube (or reverse) replace creates the right texture type.
 			image->flags = flags;
-			__R_CreateMTLTexture( image, destFormat, mipNum, width, height );
+			__R_CreateNativeTexture( image, destFormat, mipNum, width, height );
 			image->binding = RIDescriptorSampledImage( &rsh.device, &image->view, RI_RESOURCE_STATE_SHADER_RESOURCE );
 			image->samplerBinding = RIDescriptorSampler( &rsh.device, R_ResolveSamplerDescriptor( image->flags ) );
 		}
 #endif
+	} else if( image->flags != flags ) {
+		image->flags = flags;
+		image->samplerBinding = RIDescriptorSampler( &rsh.device, R_ResolveSamplerDescriptor( image->flags ) );
 	}
 	image->flags = flags;
 	image->samples = samples;
@@ -1499,27 +1572,16 @@ void R_ReplaceSubImage( image_t *image, int layer, int x, int y, uint8_t **pic, 
 	enum RI_Format_e srcFormat = __R_ResolveDataFormat( image->flags, image->samples );
 
 	uint8_t *tmpBuffer = NULL;
+	uint8_t *src = buf;
 	if( !( image->flags & IT_CUBEMAP ) && ( image->flags & ( IT_FLIPX | IT_FLIPY | IT_FLIPDIAGONAL ) ) ) {
+		arrsetlen( tmpBuffer, reservedSize );
 		R_FlipTexture( buf, tmpBuffer, width, height, image->samples, ( image->flags & IT_FLIPX ) ? true : false, ( image->flags & IT_FLIPY ) ? true : false,
 					   ( image->flags & IT_FLIPDIAGONAL ) ? true : false );
-		buf = tmpBuffer;
+		src = tmpBuffer;
 	}
 
-	uint32_t w = width;
-	uint32_t h = height;
-	// R_ResourceTransitionTexture(image->texture,(NriAccessLayoutStage){} );
-	for( size_t i = 0; i < image->mipNum; i++ ) {
-		__R_CopyTextureDataTexture( image, layer, i, x, y, w, h, srcFormat, buf );
-		R_MipMap( buf, w, h, image->samples, 1 );
-		w >>= 1;
-		h >>= 1;
-		if( w == 0 ) {
-			w = 1;
-		}
-		if( h == 0 ) {
-			h = 1;
-		}
-	}
+	__R_UploadMipChain( image, layer, x, y, width, height, image->samples, srcFormat, src, 0 );
+	arrfree( tmpBuffer );
 	arrfree( buf );
 
 	if( !( image->flags & IT_NO_DATA_SYNC ) )
@@ -1547,27 +1609,16 @@ void R_ReplaceImageLayer( image_t *image, int layer, uint8_t **pic )
 	enum RI_Format_e srcFormat = __R_ResolveDataFormat( image->flags, image->samples );
 
 	uint8_t *tmpBuffer = NULL;
+	uint8_t *src = buf;
 	if( !( image->flags & IT_CUBEMAP ) && ( image->flags & ( IT_FLIPX | IT_FLIPY | IT_FLIPDIAGONAL ) ) ) {
+		arrsetlen( tmpBuffer, reservedSize );
 		R_FlipTexture( buf, tmpBuffer, image->width, image->height, image->samples, ( image->flags & IT_FLIPX ) ? true : false, ( image->flags & IT_FLIPY ) ? true : false,
 					   ( image->flags & IT_FLIPDIAGONAL ) ? true : false );
-		buf = tmpBuffer;
+		src = tmpBuffer;
 	}
 
-	uint32_t w = image->width;
-	uint32_t h = image->height;
-	// R_ResourceTransitionTexture(image->texture,(NriAccessLayoutStage){} );
-	for( size_t i = 0; i < image->mipNum; i++ ) {
-		__R_CopyTextureDataTexture( image, layer, i, 0, 0, w, h, srcFormat, buf );
-		R_MipMap( buf, w, h, image->samples, 1 );
-		w >>= 1;
-		h >>= 1;
-		if( w == 0 ) {
-			w = 1;
-		}
-		if( h == 0 ) {
-			h = 1;
-		}
-	}
+	__R_UploadMipChain( image, layer, 0, 0, image->width, image->height, image->samples, srcFormat, src, 0 );
+	arrfree( tmpBuffer );
 	arrfree( buf );
 
 	if( !( image->flags & IT_NO_DATA_SYNC ) )
@@ -1737,6 +1788,7 @@ image_t *R_FindImage( const char *name, const char *suffix, int flags, int minmi
 	assert( ( flags & IT_CUBEMAP && uploadCount == 6 ) || ( !( flags & IT_CUBEMAP ) && uploadCount == 1 ) );
 
 	const uint32_t mipSize = __R_calculateMipMapLevel( flags, uploads[0].buffer.width, uploads[0].buffer.height, minmipsize );
+	image->mipNum = mipSize;
 	const uint32_t destFormat = __R_GetImageFormat( image );
 
 #if ( DEVICE_IMPL_VULKAN )
@@ -1768,7 +1820,7 @@ image_t *R_FindImage( const char *name, const char *suffix, int flags, int minmi
 			// allocate vma and bind dedicated VMA
 			VmaAllocationCreateInfo mem_reqs = { 0 };
 			mem_reqs.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-			if( !VK_WrapResult( vmaCreateImage( rsh.device.vk.vmaAllocator, &info, &mem_reqs, &image->handle.vk.image, &image->vk.vmaAlloc, NULL ) ) ) {
+			if( !VK_WrapResult( vmaCreateImage( rsh.device.vk.vmaAllocator, &info, &mem_reqs, &image->handle.vk.image, &image->handle.vk.allocation, NULL ) ) ) {
 				ri.Com_Printf( S_COLOR_YELLOW "Failed to Create Image: %s\n", image->name.buf );
 				__FreeImage( image );
 				image = NULL;
@@ -1805,10 +1857,10 @@ image_t *R_FindImage( const char *name, const char *suffix, int flags, int minmi
 		}
 	}
 #endif
-#if ( DEVICE_IMPL_MTL )
-	if( RIIsTargetSelected( RI_DEVICE_API_MTL ) ) {
+#if ( DEVICE_IMPL_MTL || DEVICE_IMPL_D3D12 )
+	if( !RIIsTargetSelected( RI_DEVICE_API_VK ) ) {
 		{
-			__R_CreateMTLTexture( image, destFormat, mipSize, image->width, image->height );
+			__R_CreateNativeTexture( image, destFormat, mipSize, image->width, image->height );
 			image->binding = RIDescriptorSampledImage( &rsh.device, &image->view, RI_RESOURCE_STATE_SHADER_RESOURCE );
 			image->samplerBinding = RIDescriptorSampler( &rsh.device, R_ResolveSamplerDescriptor( image->flags ) );
 			assert( !RI_IsEmptyDescriptor( &image->samplerBinding ) );
@@ -1831,19 +1883,7 @@ image_t *R_FindImage( const char *name, const char *suffix, int flags, int minmi
 			src = &transformBuffer;
 		}
 
-		// R_ResourceTransitionTexture(image->texture, (NriAccessLayoutStage){} );
-		for( size_t i = 0; i < mipSize; i++ ) {
-			__R_CopyTextureDataTexture( image, index, i, 0, 0, src->width, src->height, src->def->format, src->buffer );
-			R_MipMap( src->buffer, src->width, src->height, channelCount, 1 );
-			src->width >>= 1;
-			src->height >>= 1;
-			if( src->width == 0 ) {
-				src->width = 1;
-			}
-			if( src->height == 0 ) {
-				src->height = 1;
-			}
-		}
+		__R_UploadMipChain( image, index, 0, 0, src->width, src->height, channelCount, src->def->format, src->buffer, src->rowPitch );
 	}
 
 done:
@@ -2184,6 +2224,7 @@ void R_ShutdownImages( void )
 		FreeRISampler( &rsh.device, &samplerCache[i] );
 	}
 	memset( samplerCache, 0, sizeof( samplerCache ) );
+	memset( samplerConfigHash, 0, sizeof( samplerConfigHash ) );
 
 	R_ReleaseBuiltinImages();
 

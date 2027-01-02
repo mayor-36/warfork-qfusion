@@ -6,6 +6,7 @@
 #include "ri_types.h"
 #include "ri_vk.h"
 #include "ri_mtl.h"
+#include "ri_d3d12.h"
 #include "../qcommon/qcommon.h"
 
 #if ( DEVICE_IMPL_VULKAN )
@@ -18,8 +19,8 @@ static uint32_t __priority_BT709_G22_16BIT( const VkSurfaceFormatKHR *surface )
 static uint32_t __priority_BT709_G22_8BIT( const VkSurfaceFormatKHR *surface )
 {
 	// https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/vkGetPhysicalDeviceSurfaceFormatsKHR.html
-	// There is always a corresponding UNORM, SRGB just need to consider UNORM
-	return ( ( surface->format == VK_FORMAT_R8G8B8A8_UNORM || surface->format == VK_FORMAT_B8G8R8A8_UNORM ) << 0 ) | ( ( surface->colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ) << 1 );
+	// Strictly prefer 8-bit UNORM (bit 1) over sRGB/16-bit formats, with SRGB_NONLINEAR colorspace as tiebreaker (bit 0).
+	return ( ( surface->format == VK_FORMAT_R8G8B8A8_UNORM || surface->format == VK_FORMAT_B8G8R8A8_UNORM ) << 1 ) | ( ( surface->colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ) << 0 );
 }
 
 static uint32_t __priority_BT709_G22_10BIT( const VkSurfaceFormatKHR *surface )
@@ -106,7 +107,7 @@ static VkPresentModeKHR __VK_SelectPresentMode( struct RIDevice_s *dev, VkSurfac
 	// This mode waits for the vertical blank ("v-sync")
 	VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
 	if( !vsync ) {
-		const VkPresentModeKHR preferredModeList[] = { VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_FIFO_RELAXED_KHR, VK_PRESENT_MODE_FIFO_KHR };
+		const VkPresentModeKHR preferredModeList[] = { VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_FIFO_RELAXED_KHR, VK_PRESENT_MODE_FIFO_KHR };
 		for( size_t j = 0; j < Q_ARRAY_COUNT( preferredModeList ); j++ ) {
 			uint32_t i = 0;
 			for( ; i < presentModeCount; ++i ) {
@@ -211,6 +212,8 @@ int InitRISwapchain( struct RIDevice_s *dev, struct RISwapchainDesc_s *init, str
 
 		const VkPresentModeKHR presentMode = __VK_SelectPresentMode( dev, swapchain->vk.surface, init->vsync );
 		const VkExtent2D extent = __VK_ResolveSwapchainExtent( &surfaceCaps, init->width, init->height );
+		Com_DPrintf( "Swapchain: format=%d colorSpace=%d presentMode=%d extent=%ux%u vsync=%d\n",
+					 (int)selectedSurf->format, (int)selectedSurf->colorSpace, (int)presentMode, extent.width, extent.height, (int)init->vsync );
 		if( extent.width == 0 || extent.height == 0 ) {
 			Com_Printf( S_COLOR_RED "Swapchain: surface has a zero extent\n" );
 			vkDestroySurfaceKHR( RIGetVkInstance(), swapchain->vk.surface, NULL );
@@ -320,6 +323,11 @@ int InitRISwapchain( struct RIDevice_s *dev, struct RISwapchainDesc_s *init, str
 		}
 	}
 #endif
+#if ( DEVICE_IMPL_D3D12 )
+	if( RIIsTargetSelected( RI_DEVICE_API_D3D12 ) ) {
+		return RI_D3D12_InitSwapchain( dev, init, swapchain );
+	}
+#endif
 	return RI_SUCCESS;
 }
 
@@ -387,6 +395,11 @@ uint32_t RISwapchainAcquireNextTexture( struct RIDevice_s *dev, struct RISwapcha
 		}
 	}
 #endif
+#if ( DEVICE_IMPL_D3D12 )
+	if( RIIsTargetSelected( RI_DEVICE_API_D3D12 ) ) {
+		return RI_D3D12_SwapchainAcquire( swapchain );
+	}
+#endif
 	return 0;
 }
 
@@ -416,6 +429,12 @@ void FreeRISwapchain( struct RIDevice_s *dev, struct RISwapchain_s *swapchain )
 #if ( DEVICE_IMPL_MTL )
 	if( RIIsTargetSelected( RI_DEVICE_API_MTL ) ) {
 		// The CAMetalLayer and its drawables are owned by the window / autorelease pool; just drop our refs.
+		memset( swapchain, 0, sizeof( struct RISwapchain_s ) );
+	}
+#endif
+#if ( DEVICE_IMPL_D3D12 )
+	if( RIIsTargetSelected( RI_DEVICE_API_D3D12 ) ) {
+		RI_D3D12_FreeSwapchain( swapchain );
 		memset( swapchain, 0, sizeof( struct RISwapchain_s ) );
 	}
 #endif
@@ -517,6 +536,9 @@ int RISwapchainFrameSubmit( struct RIDevice_s *dev, struct RISwapchain_s *swapch
 			// flushes the flip on this thread and returns the drawable to the layer's pool. A GPU-scheduled
 			// presentDrawable does NOT recycle here (the engine never services the Cocoa run loop), so this
 			// stays synchronous — ~vsync paced, one frame in flight. (Async pacing was tried and hangs.)
+			// always reserved, even when no drawable was acquired: the frame is still submitted and still paced
+			const uint64_t signalValue = RITimelineNext( desc->timeline );
+			mtlc_command_buffer_encode_signal_event( desc->cmd->mtl.cmd, desc->timeline->mtl.event, signalValue );
 			mtlc_command_buffer_commit( desc->cmd->mtl.cmd );
 			mtlc_command_buffer_wait_until_scheduled( desc->cmd->mtl.cmd );
 			if( !swapchain->mtl.acquireFailed && !ca_metal_drawable_is_nil( swapchain->mtl.currentDrawable ) ) {
@@ -528,6 +550,12 @@ int RISwapchainFrameSubmit( struct RIDevice_s *dev, struct RISwapchain_s *swapch
 			swapchain->mtl.currentTexture = mtlc_texture_from_id( NULL );
 			swapchain->mtl.acquireFailed = 0;
 		}
+	}
+#endif
+#if ( DEVICE_IMPL_D3D12 )
+	if( RIIsTargetSelected( RI_DEVICE_API_D3D12 ) ) {
+		RI_D3D12_Submit( dev, queue, desc->cmd, desc->timeline, RITimelineNext( desc->timeline ) );
+		RI_D3D12_SwapchainPresent( dev, swapchain );
 	}
 #endif
 	return RI_SUCCESS;
@@ -680,6 +708,11 @@ int RISwapchainResize( struct RIDevice_s *dev, struct RISwapchain_s *swapchain, 
 		}
 	}
 #endif
+#if ( DEVICE_IMPL_D3D12 )
+	if( RIIsTargetSelected( RI_DEVICE_API_D3D12 ) ) {
+		return RI_D3D12_SwapchainResize( dev, swapchain, width, height );
+	}
+#endif
 	return 1;
 }
 
@@ -707,6 +740,11 @@ struct RITextureView_s RISwapchainGetTextureView(struct RISwapchain_s *swapchain
 		view.mtl.texture = swapchain->mtl.currentTexture; // the acquired drawable's texture serves as its view
 	}
 #endif
+#if ( DEVICE_IMPL_D3D12 )
+	if( RIIsTargetSelected( RI_DEVICE_API_D3D12 ) ) {
+		view = RI_D3D12_SwapchainView( swapchain, index );
+	}
+#endif
 	return view;
 }
 
@@ -723,6 +761,11 @@ struct RITexture_s RISwapchainGetTexture(struct RISwapchain_s *swapchain, uint32
 		texture.mtl.texture = swapchain->mtl.currentTexture; // swapchain-owned drawable texture
 	}
 #endif
+#if ( DEVICE_IMPL_D3D12 )
+	if( RIIsTargetSelected( RI_DEVICE_API_D3D12 ) ) {
+		texture = RI_D3D12_SwapchainTexture( swapchain, index );
+	}
+#endif
 	return texture;
 }
 
@@ -736,6 +779,11 @@ uint32_t RISwapchainGetImageCount( struct RISwapchain_s *swapchain )
 #if ( DEVICE_IMPL_MTL )
 	if( RIIsTargetSelected( RI_DEVICE_API_MTL ) ) {
 		return 1; // one logical drawable in flight; enough for IsRISwapchainValid and frame pacing
+	}
+#endif
+#if ( DEVICE_IMPL_D3D12 )
+	if( RIIsTargetSelected( RI_DEVICE_API_D3D12 ) ) {
+		return RI_D3D12_SwapchainImageCount( swapchain );
 	}
 #endif
 	return 0;

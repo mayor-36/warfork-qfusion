@@ -34,6 +34,9 @@ struct RIBlockMem_s RIUniformScratchAllocHandler( struct RIDevice_s *device, str
 				return mem;
 			}
 			mem.pMappedAddress = allocationInfo.pMappedData;
+			VkMemoryPropertyFlags memFlags = 0;
+			vmaGetAllocationMemoryProperties( device->vk.vmaAllocator, mem.vk.allocator, &memFlags );
+			mem.vk.isCoherent = ( memFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT ) != 0;
 		}
 	}
 #endif
@@ -48,6 +51,13 @@ struct RIBlockMem_s RIUniformScratchAllocHandler( struct RIDevice_s *device, str
 			mem.mtl.buffer = buf.mtl.buffer;
 			mem.pMappedAddress = RIBufferMappedData( device, &buf );
 		}
+	}
+#endif
+#if ( DEVICE_IMPL_D3D12 )
+	if( RIIsTargetSelected( RI_DEVICE_API_D3D12 ) ) {
+		const struct RIBufferDesc_s desc = { .size = size, .usage = RI_BUFFER_USAGE_CONSTANT_BUFFER, .memoryLocation = RI_MEMORY_HOST_UPLOAD };
+		InitRIBuffer( device, &desc, &mem.d3d12.buffer );
+		mem.pMappedAddress = RIBufferMappedData( device, &mem.d3d12.buffer );
 	}
 #endif
 	return mem;
@@ -77,6 +87,11 @@ static inline bool __isPoolSlotEmpty( struct RIDevice_s *device, struct RIBlockM
 		return mtlc_buffer_is_nil( block->mtl.buffer );
 	}
 #endif
+#if ( DEVICE_IMPL_D3D12 )
+	if( RIIsTargetSelected( RI_DEVICE_API_D3D12 ) ) {
+		return !IsRIBufferValid( &block->d3d12.buffer );
+	}
+#endif
 	return false;
 }
 
@@ -99,6 +114,11 @@ static inline void __FreeRIBlockMem(struct RIDevice_s *device,struct RIBlockMem_
 			mtlc_buffer_release( block->mtl.buffer );
 			block->mtl.buffer = mtlc_buffer_from_id( NULL );
 		}
+	}
+#endif
+#if ( DEVICE_IMPL_D3D12 )
+	if( RIIsTargetSelected( RI_DEVICE_API_D3D12 ) ) {
+		FreeRIBuffer( device, &block->d3d12.buffer );
 	}
 #endif
 }
@@ -215,7 +235,7 @@ void RIFinishScrachReq( struct RIDevice_s *device, struct RIBufferScratchAllocRe
 {
 #if ( DEVICE_IMPL_VULKAN )
 	if( RIIsTargetSelected( RI_DEVICE_API_VK ) ) {
-		if( req->block.vk.allocator )
+		if( req->block.vk.allocator && !req->block.vk.isCoherent )
 			VK_WrapResult( vmaFlushAllocation( device->vk.vmaAllocator, req->block.vk.allocator, req->bufferOffset, req->bufferSize ) );
 	}
 #endif
